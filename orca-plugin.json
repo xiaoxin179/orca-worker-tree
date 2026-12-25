@@ -1,0 +1,52 @@
+{
+  "id": "worker-tree",
+  "name": "Worker Tree",
+  "version": "0.1.0",
+  "manifestVersion": 2,
+  "pluginApi": 1,
+  "engines": {
+    "orca": ">=1.4.321"
+  },
+  "execution": "trusted-worker",
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "workers",
+        "title": "工作区与 Worker",
+        "icon": "bot",
+        "entry": "src/panel.ts",
+        "ui": "html",
+        "whenHidden": "close"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  }
+}
