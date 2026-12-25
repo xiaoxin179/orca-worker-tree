@@ -10,8 +10,8 @@ function sameWorker(a: WorkerRow, b: WorkerRow) {
 }
 
 function sameGroup(a: WorkspaceRow, b: WorkspaceRow) {
-  return a.key === b.key && a.title === b.title && a.current === b.current && a.canOpen === b.canOpen &&
-    equalRows(a.workers, b.workers, sameWorker)
+  return a.key === b.key && a.title === b.title && a.current === b.current && a.agent === b.agent &&
+    a.canOpen === b.canOpen && equalRows(a.workers, b.workers, sameWorker)
 }
 
 export function snapshotChange(a: Snapshot, b: Snapshot): 'tree' | 'read' | 'none' {

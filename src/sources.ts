@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { win32 } from 'node:path'
 import type { HostMethods } from 'orca/host'
-import type { Dispatch, DispatchCandidate, HostWorkspace, LiveAgent, LocalWorkspace } from './types.ts'
+import type { AgentKind, Dispatch, DispatchCandidate, HostWorkspace, LiveAgent, LocalWorkspace } from './types.ts'
 import { agentKind, agentState, normalizedPath, paneId, safeModel, safeTitle, sessionId } from './tree.ts'
 
 const FALLBACK = 'C:\\app\\codeAgentApp\\Orca\\resources\\bin\\orca.exe'
@@ -42,6 +42,20 @@ export function projectAgent(raw: unknown, chat = false): LiveAgent | null {
   }
 }
 
+export function primaryWorkspaceAgent(rawAgents: readonly unknown[], nested: ReadonlySet<string>): AgentKind | null {
+  const kinds = new Set<AgentKind>()
+  for (const value of rawAgents) {
+    const a = record(value)
+    const sid = sessionId(a.orcaSessionId)
+    if (sid && nested.has(sid)) continue
+    const kind = agentKind(a.agentType) ?? agentKind(a.agent)
+    if (!kind) return null
+    kinds.add(kind)
+    if (kinds.size > 1) return null
+  }
+  return kinds.size === 1 ? [...kinds][0] : null
+}
+
 export function projectWorktrees(raw: unknown): { rows: LocalWorkspace[]; truncated: boolean; total: number } {
   const reply = record(raw)
   if (!Array.isArray(reply.worktrees)) throw new Error('worktree_list_invalid')
@@ -75,6 +89,7 @@ export function projectWorktrees(raw: unknown): { rows: LocalWorkspace[]; trunca
       parentId: parents.size === 1 ? [...parents][0] : undefined,
       botLinked: linked || w.bot === true || text(w.bot) !== null,
       at: time(w.lastActivityAt),
+      primaryAgent: bot ? null : primaryWorkspaceAgent(topLevel, nested),
       // A supervised chat can have a coordinator pane and still be listed at the top level.
       agents: bot ? [] : topLevel.flatMap((value) => {
         const agent = projectAgent(value)

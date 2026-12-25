@@ -127,6 +127,17 @@ export function workspaceScope(workspaces: LocalWorkspace[]) {
   return { context, scopeKey, keys }
 }
 
+export function resolveWorkspaceAgent(workspace: LocalWorkspace): AgentKind | null {
+  if (workspace.primaryAgent !== undefined) return workspace.primaryAgent
+  const kinds = new Set<AgentKind>()
+  for (const agent of dedupeAgents(workspace.agents)) {
+    if (!agent.kind) return null
+    kinds.add(agent.kind)
+    if (kinds.size > 1) return null
+  }
+  return kinds.size === 1 ? [...kinds][0] : null
+}
+
 export function snapshotRows(workspaces: LocalWorkspace[], hosts: HostWorkspace[], dispatched: Dispatch[]) {
   const targets = new Map<string, Target>()
   const unique = new Map(workspaces.filter((row) => !row.bot).map((row) => [row.id, row]))
@@ -155,7 +166,10 @@ export function snapshotRows(workspaces: LocalWorkspace[], hosts: HostWorkspace[
       }
     })
     remaining -= workers.length
-    return { key: workspace.key, title: workspace.title, current: workspace.current, canOpen: Boolean(hostId), workers }
+    return {
+      key: workspace.key, title: workspace.title, current: workspace.current,
+      agent: resolveWorkspaceAgent(workspace), canOpen: Boolean(hostId), workers,
+    }
   })
   return { groups: publicGroups, targets, truncated }
 }
@@ -177,7 +191,7 @@ export function treeItems(groups: WorkspaceRow[], filters: Filters): TreeItem[] 
     const showEmpty = filters.showEmpty && group.workers.length === 0 && groupMatch &&
       filters.state === 'all' && !filters.confirmed
     if (!children.length && !showEmpty) return []
-    return [{ key: group.key, label: group.title, icon: 'folder',
+    return [{ key: group.key, label: group.title, icon: group.agent ? 'agent' : 'folder',
       description: [group.current ? '当前' : '', children.length + ' 个'].filter(Boolean).join(' · '),
       children }]
   })

@@ -7,8 +7,9 @@ import { pointerSort } from './drag.ts'
 import { placeChildren, setAttribute, setClass, setHidden, setText } from './reconcile-dom.ts'
 import { snapshotChange } from './snapshot.ts'
 import { copyReference, workerReference } from './reference.ts'
+import { setWorkspaceIcon } from './icons.ts'
 
-type ItemView = { button: HTMLButtonElement; title: HTMLSpanElement; prefix: HTMLSpanElement; detail: HTMLSpanElement }
+type ItemView = { button: HTMLButtonElement; icon?: HTMLSpanElement; title: HTMLSpanElement; prefix: HTMLSpanElement; detail: HTMLSpanElement }
 type RowView = { block: HTMLLIElement; item: ItemView }
 type GroupView = RowView & { fold: HTMLButtonElement; children: HTMLUListElement; workers: Map<string, RowView> }
 
@@ -309,23 +310,26 @@ function mount() {
     updateStamp(snapshot?.updated ?? null)
   }
 
-  function itemButton(key: string): ItemView {
+  function itemButton(key: string, withIcon = false): ItemView {
     const control = button('', () => select(key), 'item')
     control.dataset.key = key
+    const icon = withIcon ? node('span', '', 'workspace-icon') : undefined
+    if (icon) icon.setAttribute('aria-hidden', 'true')
     const title = node('span', '', 'title')
     const description = node('span', '', 'muted description')
     const prefix = node('span')
     const detail = node('span')
     description.append(prefix, detail)
-    control.append(title, description)
-    return { button: control, title, prefix, detail }
+    if (icon) control.append(icon, title, description)
+    else control.append(title, description)
+    return { button: control, icon, title, prefix, detail }
   }
 
   function createGroup(key: string): GroupView {
     const block = node('li', '', 'group')
     const row = node('div', '', 'row group-row')
     const children = node('ul', '', 'children')
-    const item = itemButton(key)
+    const item = itemButton(key, true)
     const fold = button('', () => {
       prefs.collapsed = prefs.collapsed.includes(key) ? prefs.collapsed.filter((entry) => entry !== key) :
         [...prefs.collapsed, key]
@@ -371,6 +375,7 @@ function mount() {
       setAttribute(gb.fold, 'aria-expanded', String(expanded))
       setAttribute(gb.fold, 'aria-label', (expanded ? '折叠 ' : '展开 ') + group.title)
       setHidden(gb.children, !expanded || count === 0)
+      if (gb.item.icon) setWorkspaceIcon(gb.item.icon, group.agent)
       updateItem(gb.item, group, group.current ? '当前 · ' : '', count + ' 个')
       removeMissing(gb.workers, new Set(group.workers.map((row) => row.key)))
       const children = group.workers.map((worker) => {
@@ -474,7 +479,13 @@ const STYLES = [
   '.row{position:relative;display:flex;align-items:center;gap:2px;min-width:0}',
   '.group[hidden],.worker-row[hidden],.fold[hidden],.children[hidden]{display:none}',
   '.item{display:grid;flex:1;gap:1px;border:0;background:transparent;text-align:left;padding:4px 5px;min-width:0}',
+  '.group-row .item{grid-template-columns:16px minmax(0,1fr);column-gap:6px;align-items:center}',
+  '.workspace-icon{grid-column:1;grid-row:1/span 2;width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;color:var(--orca-foreground)}',
+  '.workspace-icon[data-agent="neutral"]{color:var(--orca-muted-foreground)}',
+  '.workspace-icon svg{display:block;width:14px;height:14px}',
+  '.group-row .title,.group-row .description{grid-column:2}',
   '.title,.description{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.group-row .title{font-weight:600}',
+  '.item[aria-pressed="true"] .workspace-icon,button:hover:not(:disabled) .workspace-icon{color:currentColor}',
   '.fold{border:0;background:transparent;padding:1px 3px}.grip{color:var(--orca-muted-foreground);cursor:grab;padding:2px;user-select:none}',
   '.sorting{cursor:grabbing;user-select:none;overflow-anchor:none}.drag-peer{transition:transform 160ms cubic-bezier(0.2, 0, 0, 1)}',
   '.dragging{position:relative;z-index:2;transition:none;background:var(--orca-card);border-radius:var(--orca-radius,5px);box-shadow:0 2px 9px #0003;pointer-events:none}',

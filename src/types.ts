@@ -25,6 +25,7 @@ export type LocalWorkspace = {
   parentId?: string
   botLinked?: boolean
   at: number
+  primaryAgent?: AgentKind | null
   agents: LiveAgent[]
 }
 
@@ -58,6 +59,7 @@ export type WorkspaceRow = {
   key: string
   title: string
   current: boolean
+  agent: AgentKind | null
   canOpen: boolean
   workers: WorkerRow[]
 }

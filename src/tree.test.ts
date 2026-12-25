@@ -1,8 +1,9 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import * as workerModule from './worker.ts'
-import { Sources, projectAgent, projectDispatch, projectDispatchCandidate, projectWorktrees } from './sources.ts'
-import { dispatchMatch, matchWorkspace, navigate, RevisionGate, snapshotRows, treeItems, workspaceScope } from './tree.ts'
+import { Sources, primaryWorkspaceAgent, projectAgent, projectDispatch, projectDispatchCandidate, projectWorktrees } from './sources.ts'
+import { dispatchMatch, matchWorkspace, navigate, resolveWorkspaceAgent, RevisionGate, snapshotRows, treeItems, workspaceScope } from './tree.ts'
+import { setWorkspaceIcon, workspaceIconSpec } from './icons.ts'
 import { moved, orderedKeys, readPreferences, reconcile } from './order.ts'
 import { preview } from './drag.ts'
 import { menuPosition } from './panel.ts'
@@ -16,7 +17,7 @@ import type { Dispatch, LiveAgent, LocalWorkspace, Snapshot } from './types.ts'
 test('equal independent snapshot objects produce only a read heartbeat when time changed', () => {
   const live: Snapshot = {
     revision: 1, updated: 1, phase: 'ready', all: false, notices: [], context: '研发',
-    scopeKey: 'dev', groups: [{ key: 'w-a', title: '开发', current: true, canOpen: true,
+    scopeKey: 'dev', groups: [{ key: 'w-a', title: '开发', current: true, agent: 'codex', canOpen: true,
       workers: [{ key: 'worker', title: '规则', state: 'done', agent: 'Codex', model: 'gpt-6.2-sol',
         dispatched: true, canOpen: true }] }],
   }
@@ -36,6 +37,8 @@ test('equal independent snapshot objects produce only a read heartbeat when time
     assert.equal(snapshotChange(live, { ...next, groups: [{ ...group, workers: [worker] }] }), 'tree')
   }
   assert.equal(snapshotChange(live, { ...next, groups: [{ ...next.groups[0], current: false }] }), 'tree')
+  assert.equal(snapshotChange(live, { ...next, groups: [{ ...next.groups[0], agent: 'antigravity' }] }), 'tree')
+  assert.equal(snapshotChange(live, { ...next, groups: [{ ...next.groups[0], agent: null }] }), 'tree')
   assert.equal(snapshotChange(live, { ...next, groups: [{ ...next.groups[0], workers: [] }] }), 'tree')
 })
 
@@ -341,10 +344,10 @@ test('workspace and sibling ordering retain saved order, append new items and cl
   })
   const snap: Snapshot = { revision: 1, updated: 1, phase: 'ready', all: true,
     context: null, scopeKey: 'independent', notices: [], groups: [
-      { key: a, title: '开发', current: true, canOpen: true,
+      { key: a, title: '开发', current: true, agent: 'codex', canOpen: true,
         workers: [{ key: liveWorker, title: '协作', state: 'idle', agent: 'Codex',
           canOpen: true, model: null, dispatched: false }] },
-      { key: b, title: '资料', current: false, canOpen: true, workers: [] },
+      { key: b, title: '资料', current: false, agent: null, canOpen: true, workers: [] },
     ] }
   reconcile(prefs, { ...snap, phase: 'degraded', groups: [] })
   assert.deepEqual(prefs.workspace.all, [b, stale])
@@ -363,6 +366,167 @@ test('search and status and confirmed filters compose for the HTML panel', () =>
   assert.equal(treeItems(groups, { ...filters, query: 'gpt-6.2', state: 'waiting', confirmed: true }).length, 0)
   assert.equal(treeItems(groups, { ...filters, query: '无结果', showEmpty: true }).length, 0)
   assert.equal(treeItems(groups, { ...filters, showEmpty: true }).length, 2)
+})
+
+test('workspace primary agent resolves only verifiable unanimous top-level sessions and falls back neutrally otherwise', () => {
+  const THIRD = '12345678-abcd-4321-8123-123456789abe'
+  const rawRow = (id: string, displayName: string, agents: unknown[]) => ({
+    worktreeId: id, path: 'C:\\Demo\\' + id, workspaceKind: 'git', hostId: 'local', isArchived: false, displayName, agents,
+  })
+  const rows = projectWorktrees({
+    worktrees: [
+      rawRow('orca-worker-tree', 'Orca 编排侧栏', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'antigravity', state: 'working', updatedAt: 30 },
+      ]),
+      rawRow('todolist', 'todolist 日常开发', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'codex', state: 'done', updatedAt: 20 },
+      ]),
+      rawRow('screenshot', 'Snaply 截图工具', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'codex', state: 'done', updatedAt: 10 },
+        { orcaSessionId: OTHER, paneKey: 'structured-agent-session-' + OTHER, agentType: 'codex', state: 'done', updatedAt: 25 },
+      ]),
+      rawRow('mixed-done', '多会话混排已结束', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'antigravity', state: 'done', updatedAt: 10 },
+        { orcaSessionId: OTHER, paneKey: 'structured-agent-session-' + OTHER, agentType: 'codex', state: 'done', updatedAt: 99 },
+      ]),
+      rawRow('mixed-active', '多会话工作与结束混排', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'codex', state: 'done', updatedAt: 10 },
+        { orcaSessionId: OTHER, paneKey: 'structured-agent-session-' + OTHER, agentType: 'antigravity', state: 'working', updatedAt: 99 },
+      ]),
+      rawRow('mixed-other-agent', '含其他官方Agent类型', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'codex', state: 'done', updatedAt: 10 },
+        { orcaSessionId: OTHER, paneKey: 'structured-agent-session-' + OTHER, agentType: 'gemini', state: 'done', updatedAt: 20 },
+      ]),
+      rawRow('unsupported-only', '仅未映射Agent类型', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'claude', state: 'done', updatedAt: 10 },
+      ]),
+      rawRow('nested-subagent', '含不同类型嵌套子Agent', [
+        { orcaSessionId: ID, paneKey: PANE, agentType: 'codex', state: 'working', children: [{ orcaSessionId: OTHER }] },
+        { orcaSessionId: OTHER, paneKey: 'structured-agent-session-' + OTHER, agentType: 'antigravity', state: 'working' },
+      ]),
+      rawRow('empty-workspace', '无会话工作区', []),
+      rawRow('unknown-agent', '缺失Agent字段', [
+        { orcaSessionId: THIRD, paneKey: 'structured-agent-session-' + THIRD, agentType: null, state: 'done' },
+      ]),
+    ],
+  }).rows
+  const byId = new Map(snapshotRows(rows, [], []).groups.map((group) => [group.title, group]))
+  assert.equal(byId.get('Orca 编排侧栏')?.agent, 'antigravity')
+  assert.equal(byId.get('todolist 日常开发')?.agent, 'codex')
+  assert.equal(byId.get('Snaply 截图工具')?.agent, 'codex')
+  assert.equal(byId.get('多会话混排已结束')?.agent, null)
+  assert.equal(byId.get('多会话工作与结束混排')?.agent, null)
+  assert.equal(byId.get('含其他官方Agent类型')?.agent, null)
+  assert.equal(byId.get('仅未映射Agent类型')?.agent, null)
+  assert.equal(byId.get('含不同类型嵌套子Agent')?.agent, 'codex')
+  assert.equal(byId.get('无会话工作区')?.agent, null)
+  assert.equal(byId.get('缺失Agent字段')?.agent, null)
+  assert.equal(primaryWorkspaceAgent([], new Set()), null)
+  assert.equal(resolveWorkspaceAgent({ ...workspace, agents: [] }), null)
+  assert.equal(resolveWorkspaceAgent({ ...workspace, agents: [agent, { ...agent, session: OTHER, kind: 'antigravity' }] }), null)
+})
+
+test('worker publishes a tree snapshot when the workspace primary session switches or clears', async () => {
+  const read = Sources.prototype.read
+  const enrich = Sources.prototype.enrich
+  let currentAgents: LiveAgent[] = [{ ...agent, kind: 'codex' }]
+  let primaryAgent: LocalWorkspace['primaryAgent'] = 'codex'
+  Sources.prototype.read = async () => ({
+    rows: [{ ...workspace, primaryAgent, agents: currentAgents }], notices: [],
+  })
+  Sources.prototype.enrich = async () => ({ rows: [], partial: false })
+  try {
+    const posts: { event: string; payload: Snapshot }[] = []
+    let readLease: ((input: { visible: boolean; refresh: boolean }, ctx: PanelRequestContext) => Promise<Snapshot>) | undefined
+    const disposable = { dispose() {} }
+    workerModule.default({
+      events: { on: () => disposable },
+      panels: {
+        post: (event: string, payload: Snapshot) => posts.push({ event, payload }),
+        handle: (name: string, handler: typeof readLease) => {
+          if (name === 'workers.lease') readLease = handler
+          return disposable
+        },
+      },
+      host: { call: async () => ({ truncated: false, workspaces: [] }) },
+    } as unknown as OrcaWorkerApi)
+    try {
+      assert.ok(readLease)
+      const lease = () => readLease!({ visible: true, refresh: true }, {
+        panel: { id: 'switch-panel', contributionId: 'workers', surface: 'panel' }, signal: new AbortController().signal,
+      })
+      const first = await lease()
+      assert.equal(first.groups[0]?.agent, 'codex')
+
+      currentAgents = [{ ...agent, session: OTHER, kind: 'antigravity' }]
+      primaryAgent = 'antigravity'
+      const switched = await lease()
+      assert.equal(switched.groups[0]?.agent, 'antigravity')
+      assert.ok(switched.revision > first.revision)
+      assert.equal(posts.at(-1)?.event, 'workers.snapshot')
+      assert.equal(posts.at(-1)?.payload.groups[0]?.agent, 'antigravity')
+
+      currentAgents = []
+      primaryAgent = null
+      const cleared = await lease()
+      assert.equal(cleared.groups[0]?.agent, null)
+      assert.ok(cleared.revision > switched.revision)
+      assert.equal(posts.at(-1)?.event, 'workers.snapshot')
+      assert.equal(posts.at(-1)?.payload.groups[0]?.agent, null)
+    } finally { workerModule.deactivate() }
+  } finally {
+    Sources.prototype.read = read
+    Sources.prototype.enrich = enrich
+  }
+})
+
+test('workspace icon specs cover antigravity, codex and neutral fallback and update SVG in place', () => {
+  assert.equal(workspaceIconSpec('antigravity').kind, 'antigravity')
+  assert.equal(workspaceIconSpec('codex').kind, 'codex')
+  assert.equal(workspaceIconSpec(null).kind, 'neutral')
+  assert.equal(workspaceIconSpec(undefined).kind, 'neutral')
+
+  const originalDocument = globalThis.document
+  type MockNode = { tag: string; attrs: Record<string, string>; children: MockNode[]; setAttribute(k: string, v: string): void; append(...nodes: MockNode[]): void }
+  const created: MockNode[] = []
+  globalThis.document = {
+    createElementNS(_ns: string, tag: string): MockNode {
+      const el: MockNode = {
+        tag, attrs: {}, children: [],
+        setAttribute(k, v) { this.attrs[k] = v },
+        append(...nodes) { this.children.push(...nodes) },
+      }
+      created.push(el)
+      return el
+    },
+  } as unknown as Document
+  try {
+    const host = {
+      dataset: {} as Record<string, string>,
+      title: '',
+      firstElementChild: null as MockNode | null,
+      replaceChildren(node: MockNode) { this.firstElementChild = node },
+    }
+    setWorkspaceIcon(host as unknown as HTMLElement, 'antigravity')
+    assert.equal(host.dataset.agent, 'antigravity')
+    assert.equal(host.firstElementChild?.tag, 'svg')
+    assert.equal(host.firstElementChild?.children[0]?.attrs.d, workspaceIconSpec('antigravity').path)
+    const countAfterFirst = created.length
+
+    setWorkspaceIcon(host as unknown as HTMLElement, 'antigravity')
+    assert.equal(created.length, countAfterFirst)
+
+    setWorkspaceIcon(host as unknown as HTMLElement, 'codex')
+    assert.equal(host.dataset.agent, 'codex')
+    assert.equal(host.firstElementChild?.children[0]?.attrs.d, workspaceIconSpec('codex').path)
+
+    setWorkspaceIcon(host as unknown as HTMLElement, null)
+    assert.equal(host.dataset.agent, 'neutral')
+    assert.equal(host.firstElementChild?.attrs.stroke, 'currentColor')
+    assert.equal(host.firstElementChild?.children[0]?.attrs.d, workspaceIconSpec(null).path)
+  } finally {
+    globalThis.document = originalDocument
+  }
 })
 
 
