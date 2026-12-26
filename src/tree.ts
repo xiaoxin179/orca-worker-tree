@@ -1,6 +1,6 @@
 import type { TreeItem } from 'orca'
 import type {
-  AgentKind, Dispatch, HostWorkspace, LiveAgent, LocalWorkspace, Navigation, State, WorkspaceRow,
+  AgentKind, Dispatch, HostWorkspace, LiveAgent, LocalWorkspace, Navigation, State, WorkerRow, WorkspaceRow,
 } from './types.ts'
 
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -76,7 +76,13 @@ export function dispatchMatch(workspace: string, agent: LiveAgent, rows: Dispatc
     dispatched: Boolean(confirmed),
     ...(confirmed ? { dispatchId: confirmed.id } : {}),
     model: confirmed?.model ?? null,
+    ...(confirmed?.model && confirmed.modelSource ? { modelSource: confirmed.modelSource } : {}),
   }
+}
+
+export function workerModelDetail(worker: Pick<WorkerRow, 'agent' | 'model' | 'modelSource'>): string {
+  if (!worker.model) return worker.agent + ' · 模型未知'
+  return worker.modelSource === 'self-reported' ? worker.model + ' · 自报' : worker.model
 }
 
 const statusLabels: Record<State, string> = {
@@ -182,11 +188,12 @@ export function treeItems(groups: WorkspaceRow[], filters: Filters): TreeItem[] 
   return groups.flatMap((group): TreeItem[] => {
     const groupMatch = matches(group.title)
     const children: TreeItem[] = group.workers.filter((worker) =>
-      (groupMatch || matches(worker.title, worker.agent, worker.model, statusLabels[worker.state])) &&
+      (groupMatch || matches(worker.title, worker.agent, worker.model,
+        worker.modelSource === 'self-reported' ? '自报' : null, statusLabels[worker.state])) &&
       (filters.state === 'all' || filters.state === worker.state) &&
       (!filters.confirmed || worker.dispatched)).map((worker) => ({
       key: worker.key, label: worker.title, icon: 'bot',
-      description: statusLabels[worker.state] + ' · ' + (worker.model ?? worker.agent + ' · 模型未知'),
+      description: statusLabels[worker.state] + ' · ' + workerModelDetail(worker),
     }))
     const showEmpty = filters.showEmpty && group.workers.length === 0 && groupMatch &&
       filters.state === 'all' && !filters.confirmed

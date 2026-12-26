@@ -6,7 +6,8 @@ function equalRows<T>(a: readonly T[], b: readonly T[], same: (left: T, right: T
 
 function sameWorker(a: WorkerRow, b: WorkerRow) {
   return a.key === b.key && a.title === b.title && a.state === b.state && a.agent === b.agent &&
-    a.model === b.model && a.dispatched === b.dispatched && a.dispatchId === b.dispatchId && a.canOpen === b.canOpen
+    a.model === b.model && a.modelSource === b.modelSource && a.dispatched === b.dispatched &&
+    a.dispatchId === b.dispatchId && a.canOpen === b.canOpen
 }
 
 function sameGroup(a: WorkspaceRow, b: WorkspaceRow) {

@@ -1,6 +1,6 @@
 import type { JsonValue } from 'orca/host'
 import type { Snapshot, State } from './types.ts'
-import { statusLabels, treeItems } from './tree.ts'
+import { statusLabels, treeItems, workerModelDetail } from './tree.ts'
 import { emptyPreferences, moved, ordered, readPreferences, reconcile } from './order.ts'
 import type { DragTarget } from './order.ts'
 import { pointerSort } from './drag.ts'
@@ -391,7 +391,8 @@ function mount() {
         setHidden(wb.block, !allowed?.has(worker.key))
         setAttribute(wb.block, 'data-state', worker.state)
         setAttribute(wb.block, 'data-dispatched', String(worker.dispatched))
-        updateItem(wb.item, worker, statusLabels[worker.state] + ' · ', worker.model ?? worker.agent + ' · 模型未知')
+        setAttribute(wb.block, 'data-model-source', worker.modelSource ?? (worker.model ? 'structured' : 'none'))
+        updateItem(wb.item, worker, statusLabels[worker.state] + ' · ', workerModelDetail(worker))
         return wb.block
       })
       placeChildren(gb.children, children)

@@ -5,12 +5,17 @@ import { win32 } from 'node:path'
 import type { HostMethods } from 'orca/host'
 import type { AgentKind, Dispatch, DispatchCandidate, HostWorkspace, LiveAgent, LocalWorkspace } from './types.ts'
 import { agentKind, agentState, normalizedPath, paneId, safeModel, safeTitle, sessionId } from './tree.ts'
+import { projectInboxWorkerDone, selectSelfReportedModel } from './self-report.ts'
+import type { MinimizedWorkerDone } from './self-report.ts'
 
 const FALLBACK = 'C:\\app\\codeAgentApp\\Orca\\resources\\bin\\orca.exe'
 const LOCAL = ['--environment', 'local'] as const
 const WORKTREE_LIMIT = 500
 const PAGE_LIMIT = 4
 const MODEL_TTL = 5 * 60_000
+const INBOX_TTL = 30_000
+const INBOX_LIMIT = 50
+const INBOX_RUNS_PER_ROUND = 4
 const MODEL_PROBES_PER_ROUND = 24
 const BACKOFF = 30_000
 
@@ -145,12 +150,50 @@ export function projectDispatchCandidate(raw: unknown, workspaces: ReadonlySet<s
   return { id, workspace, kind }
 }
 
-export function projectDispatch(raw: unknown, candidate: DispatchCandidate): Dispatch | null {
+export type DispatchDetails = {
+  dispatch: Dispatch
+  runId: string | null
+  taskId: string | null
+  terminalHandle: string | null
+  lineageIds: string[]
+  status: string | null
+}
+
+type WorkerListMeta = {
+  id: string
+  workspace: string
+  runId: string | null
+  taskId: string | null
+  status: string | null
+  handle: string | null
+  isOwner: boolean
+}
+
+function projectWorkerListMeta(raw: unknown, workspaces: ReadonlySet<string>): WorkerListMeta | null {
+  const row = record(raw)
+  const p = record(row.projection)
+  const id = dispatchId(row.dispatchId)
+  const workspace = text(record(p.workspace).id, 1024)
+  if (!id || !workspace || !workspaces.has(workspace) || record(p.host).id !== 'local') return null
+  const resource = record(row.resource)
+  const owner = dispatchId(resource.ownerDispatchId)
+  return {
+    id, workspace,
+    runId: dispatchId(row.runId),
+    taskId: dispatchId(row.taskId),
+    status: text(row.dispatchStatus),
+    handle: text(row.agentTerminalHandle) ?? text(resource.terminalHandle),
+    isOwner: owner === id,
+  }
+}
+
+export function projectDispatchDetails(raw: unknown, candidate: DispatchCandidate): DispatchDetails | null {
   const response = record(raw)
   const dispatch = record(response.dispatch)
   const worker = record(response.worker)
   const projection = record(response.projection)
   const provider = record(projection.provider)
+  const resource = record(response.terminalResource)
   const launch = record(worker.startOptions)
   const effective = record(record(launch.launch).effective)
   const runtime = record(launch.runtime)
@@ -166,9 +209,30 @@ export function projectDispatch(raw: unknown, candidate: DispatchCandidate): Dis
     worker.worktreeId !== candidate.workspace || record(projection.workspace).id !== candidate.workspace ||
     !kind || (candidate.kind && candidate.kind !== kind) || !claimedKinds.every((value) => value === kind) ||
     (dispatch.status !== 'completed' && dispatch.capabilityRevokedAt) || response.handedOnTo ||
-    ['released', 'release_pending', 'release_unknown'].includes(String(record(response.terminalResource).releaseState)) ||
+    ['released', 'release_pending', 'release_unknown'].includes(String(resource.releaseState)) ||
     !['dispatched', 'completed'].includes(String(dispatch.status))) return null
-  return { id: candidate.id, workspace: candidate.workspace, kind, pane: assignee, model: safeModel(declared) }
+  const ownerDispatch = dispatchId(resource.ownerDispatchId)
+  const lineageIds = new Set<string>([candidate.id])
+  if (!ownerDispatch || ownerDispatch === candidate.id) {
+    const origin = dispatchId(resource.originDispatchId)
+    if (origin) lineageIds.add(origin)
+    for (const prior of array(resource.priorOwnerDispatchIds)) {
+      const pid = dispatchId(prior)
+      if (pid) lineageIds.add(pid)
+    }
+  }
+  return {
+    dispatch: { id: candidate.id, workspace: candidate.workspace, kind, pane: assignee, model: safeModel(declared) },
+    runId: dispatchId(dispatch.runId) ?? dispatchId(projection.runId),
+    taskId: dispatchId(dispatch.taskId) ?? dispatchId(projection.taskId),
+    terminalHandle: text(worker.agentTerminalHandle) ?? text(resource.terminalHandle),
+    lineageIds: [...lineageIds],
+    status: text(dispatch.status),
+  }
+}
+
+export function projectDispatch(raw: unknown, candidate: DispatchCandidate): Dispatch | null {
+  return projectDispatchDetails(raw, candidate)?.dispatch ?? null
 }
 
 async function resolveExecutable() {
@@ -191,7 +255,14 @@ function childEnvironment(): NodeJS.ProcessEnv {
 
 type BaseResult = { rows: LocalWorkspace[]; notices: string[] }
 type ModelResult = { rows: Dispatch[]; partial: boolean }
-type CacheEntry = { at: number; candidate: DispatchCandidate; row: Dispatch | null }
+type CacheEntry = {
+  at: number
+  candidate: DispatchCandidate
+  status: string | null
+  isOwner: boolean
+  details: DispatchDetails | null
+}
+type InboxCacheEntry = { at: number; messages: MinimizedWorkerDone[] }
 
 export class Sources {
   private executable?: Promise<string>
@@ -200,10 +271,12 @@ export class Sources {
   private modelWork?: Promise<ModelResult>
   private backoff = new Map<string, number>()
   private models = new Map<string, CacheEntry>()
+  private inbox = new Map<string, InboxCacheEntry>()
 
   dispose() {
     this.controller.abort()
     this.models.clear()
+    this.inbox.clear()
   }
 
   private async call<T>(label: string, args: string[], project: (value: unknown) => T): Promise<T> {
@@ -263,6 +336,7 @@ export class Sources {
       .map((row) => row.id))
     if (workspaces.size === 0) return { rows: [], partial: false }
     const candidates = new Map<string, DispatchCandidate>()
+    const metaById = new Map<string, WorkerListMeta>()
     let cursor: string | null = null
     let partial = false
     const seen = new Set<string>()
@@ -272,10 +346,15 @@ export class Sources {
       const result = await this.call('worker-list', args, (raw) => {
         const list = record(raw)
         const pagination = record(list.page)
-        return { items: array(list.workers).flatMap((row) => projectDispatchCandidate(row, workspaces) ?? []),
-          more: pagination.hasMore === true, cursor: cursorValue(pagination.nextCursor) }
+        const workers = array(list.workers)
+        return {
+          items: workers.flatMap((row) => projectDispatchCandidate(row, workspaces) ?? []),
+          metas: workers.flatMap((row) => projectWorkerListMeta(row, workspaces) ?? []),
+          more: pagination.hasMore === true, cursor: cursorValue(pagination.nextCursor),
+        }
       })
       for (const row of result.items) if (!candidates.has(row.id)) candidates.set(row.id, row)
+      for (const meta of result.metas) if (!metaById.has(meta.id)) metaById.set(meta.id, meta)
       if (!result.more) break
       if (!result.cursor || seen.has(result.cursor) || page === PAGE_LIMIT - 1) {
         partial = true
@@ -284,6 +363,8 @@ export class Sources {
       cursor = result.cursor
       seen.add(cursor)
     }
+    const orderedCandidates = [...candidates.values()].sort((a, b) =>
+      Number(Boolean(metaById.get(b.id)?.isOwner)) - Number(Boolean(metaById.get(a.id)?.isOwner)))
     let probes = 0
     for (const [id, value] of this.models) {
       if (Date.now() - value.at >= MODEL_TTL) this.models.delete(id)
@@ -291,26 +372,93 @@ export class Sources {
     const keyOf = (workspace: string, session: string, kind: string) => workspace + '\0' + session + '\0' + kind
     const pending = new Set(rows.flatMap((row) => row.agents.flatMap((agent) =>
       agent.kind && paneId(agent.pane) === agent.session ? keyOf(row.id, agent.session, agent.kind) : [])))
-    const found: Dispatch[] = []
-    for (const candidate of candidates.values()) {
+    const matched: { details: DispatchDetails; fresh: boolean }[] = []
+    for (const candidate of orderedCandidates) {
       if (this.controller.signal.aborted || !pending.size) break
+      const meta = metaById.get(candidate.id)
+      const status = meta?.status ?? null
+      const isOwner = Boolean(meta?.isOwner)
       let entry = this.models.get(candidate.id)
-      if (entry && (entry.candidate.workspace !== candidate.workspace || entry.candidate.kind !== candidate.kind)) entry = undefined
+      if (entry && (entry.candidate.workspace !== candidate.workspace || entry.candidate.kind !== candidate.kind ||
+        entry.status !== status || entry.isOwner !== isOwner)) entry = undefined
+      let fresh = false
       if (!entry) {
         if (probes >= MODEL_PROBES_PER_ROUND) { partial = true; break }
         probes++
+        fresh = true
         try {
-          const row = await this.call('worker-show', ['orchestration', 'worker-show', '--dispatch', candidate.id, '--full'],
-            (raw) => projectDispatch(raw, candidate))
-          entry = { at: Date.now(), candidate, row }
+          const details = await this.call('worker-show', ['orchestration', 'worker-show', '--dispatch', candidate.id, '--full'],
+            (raw) => projectDispatchDetails(raw, candidate))
+          entry = { at: Date.now(), candidate, status, isOwner, details }
           if (!this.controller.signal.aborted) this.models.set(candidate.id, entry)
         } catch { partial = true; break }
       }
-      const row = entry?.row
-      const id = row && paneId(row.pane)
-      if (row && id && pending.delete(keyOf(row.workspace, id, row.kind))) found.push(row)
+      const details = entry?.details
+      const id = details && paneId(details.dispatch.pane)
+      if (details && id && pending.delete(keyOf(details.dispatch.workspace, id, details.dispatch.kind))) {
+        matched.push({ details, fresh })
+      }
     }
-    return { rows: found, partial: pending.size > 0 && partial }
+    const found = await this.fillSelfReportedModels(matched, metaById)
+    return { rows: found.rows, partial: (pending.size > 0 && partial) || found.partial }
+  }
+
+  private async fillSelfReportedModels(
+    matched: readonly { details: DispatchDetails; fresh: boolean }[],
+    metaById: ReadonlyMap<string, WorkerListMeta>,
+  ): Promise<ModelResult> {
+    const now = Date.now()
+    for (const [runId, entry] of this.inbox) {
+      if (now - entry.at >= INBOX_TTL) this.inbox.delete(runId)
+    }
+    const needRuns = new Map<string, boolean>()
+    for (const { details, fresh } of matched) {
+      if (details.dispatch.model) continue
+      const meta = metaById.get(details.dispatch.id)
+      const runId = details.runId ?? meta?.runId ?? null
+      const handle = details.terminalHandle ?? meta?.handle ?? null
+      if (!runId || !handle) continue
+      needRuns.set(runId, (needRuns.get(runId) ?? false) || fresh)
+    }
+    let inboxProbes = 0
+    let partial = false
+    for (const [runId, forceFresh] of needRuns) {
+      if (this.controller.signal.aborted) break
+      const cached = this.inbox.get(runId)
+      if (cached && !forceFresh && Date.now() - cached.at < INBOX_TTL) continue
+      if (inboxProbes >= INBOX_RUNS_PER_ROUND) { partial = true; break }
+      inboxProbes++
+      try {
+        const messages = await this.call('inbox:' + runId,
+          ['orchestration', 'inbox', '--terminal', 'run:' + runId, '--full', '--limit', String(INBOX_LIMIT)],
+          projectInboxWorkerDone)
+        if (!this.controller.signal.aborted) this.inbox.set(runId, { at: Date.now(), messages })
+      } catch { partial = true }
+    }
+    const rows = matched.map(({ details }): Dispatch => {
+      if (details.dispatch.model) return details.dispatch
+      const meta = metaById.get(details.dispatch.id)
+      const runId = details.runId ?? meta?.runId ?? null
+      const terminalHandle = details.terminalHandle ?? meta?.handle ?? null
+      const session = paneId(details.dispatch.pane)
+      const messages = runId ? this.inbox.get(runId)?.messages : undefined
+      if (!runId || !terminalHandle || !session || !messages?.length) return details.dispatch
+      const lineage = new Map<string, string>()
+      const currentTask = details.taskId ?? meta?.taskId ?? null
+      if (currentTask) lineage.set(details.dispatch.id, currentTask)
+      for (const id of details.lineageIds) {
+        if (lineage.has(id)) continue
+        const prior = metaById.get(id)
+        if (prior?.taskId && prior.runId === runId && prior.workspace === details.dispatch.workspace) {
+          lineage.set(id, prior.taskId)
+        }
+      }
+      const reported = lineage.size
+        ? selectSelfReportedModel(messages, { runId, terminalHandle, session, kind: details.dispatch.kind, lineage })
+        : null
+      return reported ? { ...details.dispatch, model: reported, modelSource: 'self-reported' } : details.dispatch
+    })
+    return { rows, partial }
   }
 }
 

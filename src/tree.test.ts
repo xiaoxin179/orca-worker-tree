@@ -1,9 +1,10 @@
 import { assert, test } from 'orca/testing'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import * as workerModule from './worker.ts'
-import { Sources, primaryWorkspaceAgent, projectAgent, projectDispatch, projectDispatchCandidate, projectWorktrees } from './sources.ts'
-import { dispatchMatch, matchWorkspace, navigate, resolveWorkspaceAgent, RevisionGate, snapshotRows, treeItems, workspaceScope } from './tree.ts'
+import { Sources, primaryWorkspaceAgent, projectAgent, projectDispatch, projectDispatchCandidate, projectDispatchDetails, projectWorktrees } from './sources.ts'
+import { dispatchMatch, matchWorkspace, navigate, resolveWorkspaceAgent, RevisionGate, snapshotRows, treeItems, workerModelDetail, workspaceScope } from './tree.ts'
 import { setWorkspaceIcon, workspaceIconSpec } from './icons.ts'
+import { parseSelfReportedModel, projectInboxWorkerDone, safeReportedModel, selectSelfReportedModel } from './self-report.ts'
 import { moved, orderedKeys, readPreferences, reconcile } from './order.ts'
 import { preview } from './drag.ts'
 import { menuPosition } from './panel.ts'
@@ -30,7 +31,7 @@ test('equal independent snapshot objects produce only a read heartbeat when time
     { notices: ['受限'] }]) {
     assert.equal(snapshotChange(live, { ...next, ...patch } as Snapshot), 'tree')
   }
-  for (const patch of [{ state: 'working' }, { model: null }, { agent: 'Gemini' }, { title: '新标题' },
+  for (const patch of [{ state: 'working' }, { model: null }, { modelSource: 'self-reported' }, { agent: 'Gemini' }, { title: '新标题' },
     { canOpen: false }, { dispatched: false }, { dispatchId: 'ctx_new' }, { key: 'other' }]) {
     const group = next.groups[0]
     const worker = { ...group.workers[0], ...patch } as typeof group.workers[number]
@@ -527,6 +528,154 @@ test('workspace icon specs cover antigravity, codex and neutral fallback and upd
   } finally {
     globalThis.document = originalDocument
   }
+})
+
+test('self-report parser accepts bounded formal and natural-language reports and rejects prose, secrets and wrong agent families', () => {
+  assert.equal(parseSelfReportedModel('[self-report-model: Gemini Neon (High)]', 'antigravity'), 'Gemini Neon (High)')
+  assert.equal(parseSelfReportedModel('模型自报：Gemini Carbon（Medium 思考级别）', 'antigravity'), 'Gemini Carbon (Medium)')
+  assert.equal(
+    parseSelfReportedModel('本会话当前可见的运行模型为 Gemini Neon、思考级别为 High，该值源自会话初始原生设置通知。', 'antigravity'),
+    'Gemini Neon (High)',
+  )
+  assert.equal(
+    parseSelfReportedModel('当前会话可确认的实际运行模型为 Gemini Neon（High 思考级别）。', 'antigravity'),
+    'Gemini Neon (High)',
+  )
+  assert.equal(parseSelfReportedModel('实际模型为 Gemini Helium (XHigh)，已完成修改。', 'antigravity'), 'Gemini Helium (XHigh)')
+  assert.equal(parseSelfReportedModel('当前模型为 gpt-6.2-sol（Medium）', 'codex'), 'gpt-6.2-sol (Medium)')
+  // Reject audit prose mentioning models without a self-report clause, plus secrets, URLs and wrong provider family.
+  assert.equal(
+    parseSelfReportedModel('Codex 即使未传 --model 也有 runtime.source=admitted 及 model=gpt-6.2-sol；公开接口中仅 orca agent models 可得主机级默认配置模型（gemini-4-neon，非单会话实际模型）。', 'antigravity'),
+    null,
+  )
+  assert.equal(parseSelfReportedModel('当前模型为 gpt-6.2-sol', 'antigravity'), null)
+  assert.equal(parseSelfReportedModel('当前模型为 Gemini Neon (High)', 'codex'), null)
+  assert.equal(parseSelfReportedModel('当前模型为 sk-1234567890abcdef1234567890', 'antigravity'), null)
+  assert.equal(parseSelfReportedModel('当前模型为 https://example.com/gemini-4-neon', 'antigravity'), null)
+  assert.equal(parseSelfReportedModel('普通任务完成，未提及任何模型。', 'antigravity'), null)
+  assert.equal(safeReportedModel('Gemini Neon (High)', 'antigravity'), 'Gemini Neon (High)')
+  assert.equal(safeReportedModel('Gemini Neon (High)', 'codex'), null)
+})
+
+test('inbox self-report attribution verifies sender, pane session, task, dispatch lineage and picks latest update', () => {
+  const runId = 'run_demo'
+  const handle = 'structworker_demo'
+  const otherHandle = 'structworker_other'
+  const makeMsg = (overrides: Record<string, unknown>) => ({
+    id: 'msg_1', type: 'worker_done', run_id: runId, to_handle: 'run:' + runId,
+    from_handle: handle, sender_pane_key: PANE + ':inst1', sequence: 10,
+    created_at: '2026-12-26T12:00:00Z',
+    payload: JSON.stringify({ taskId: 'task_init', dispatchId: 'ctx_init', outcome: 'succeeded' }),
+    body: '当前会话可确认的实际运行模型为 Gemini Neon（High 思考级别）。',
+    ...overrides,
+  })
+  const minimized = projectInboxWorkerDone({
+    messages: [
+      makeMsg({ id: 'msg_old', sequence: 10 }),
+      makeMsg({
+        id: 'msg_audit', sequence: 12,
+        payload: JSON.stringify({ taskId: 'task_audit', dispatchId: 'ctx_audit', outcome: 'succeeded' }),
+        body: '仅 orca agent models 可得主机级默认配置模型（gemini-4-neon，非单会话实际模型）。',
+      }),
+      makeMsg({
+        id: 'msg_newer', sequence: 15,
+        payload: JSON.stringify({ taskId: 'task_follow', dispatchId: 'ctx_follow', outcome: 'succeeded' }),
+        body: '本会话当前可见的运行模型为 Gemini Carbon、思考级别为 Medium。',
+      }),
+      makeMsg({
+        id: 'msg_wrong_sender', sequence: 20, from_handle: otherHandle,
+        payload: JSON.stringify({ taskId: 'task_follow', dispatchId: 'ctx_follow', outcome: 'succeeded' }),
+        body: '[self-report-model: Gemini Helium (Low)]',
+      }),
+      makeMsg({
+        id: 'msg_wrong_pane', sequence: 21, sender_pane_key: 'structured-agent-session-' + OTHER + ':inst1',
+        payload: JSON.stringify({ taskId: 'task_follow', dispatchId: 'ctx_follow', outcome: 'succeeded' }),
+        body: '[self-report-model: Gemini Helium (Low)]',
+      }),
+      makeMsg({
+        id: 'msg_wrong_task', sequence: 22,
+        payload: JSON.stringify({ taskId: 'task_forged', dispatchId: 'ctx_follow', outcome: 'succeeded' }),
+        body: '[self-report-model: Gemini Helium (Low)]',
+      }),
+      makeMsg({
+        id: 'msg_failed', sequence: 23,
+        payload: JSON.stringify({ taskId: 'task_follow', dispatchId: 'ctx_follow', outcome: 'failed' }),
+        body: '[self-report-model: Gemini Helium (Low)]',
+      }),
+    ],
+  })
+  // Raw message bodies are never retained in minimized inbox records.
+  assert.ok(!JSON.stringify(minimized).includes('当前会话可确认'))
+
+  const lineage = new Map([['ctx_init', 'task_init'], ['ctx_audit', 'task_audit'], ['ctx_follow', 'task_follow'], ['ctx_cur', 'task_cur']])
+  assert.equal(
+    selectSelfReportedModel(minimized, { runId, terminalHandle: handle, session: ID, kind: 'antigravity', lineage }),
+    'Gemini Carbon (Medium)',
+  )
+  // Older initial dispatch only lineage resolves the initial self-report.
+  assert.equal(
+    selectSelfReportedModel(minimized, {
+      runId, terminalHandle: handle, session: ID, kind: 'antigravity',
+      lineage: new Map([['ctx_init', 'task_init'], ['ctx_cur', 'task_cur']]),
+    }),
+    'Gemini Neon (High)',
+  )
+  // No matching self-report falls back to null (never hardcodes Gemini Neon).
+  assert.equal(
+    selectSelfReportedModel(minimized, {
+      runId, terminalHandle: handle, session: ID, kind: 'antigravity',
+      lineage: new Map([['ctx_audit', 'task_audit'], ['ctx_cur', 'task_cur']]),
+    }),
+    null,
+  )
+})
+
+test('self-reported display preserves provenance and keeps structured Codex rows and old session titles intact', () => {
+  const agyAgent: LiveAgent = {
+    session: ID, pane: PANE + ':new', state: 'working', kind: 'antigravity',
+    title: '初始化 orca-worker-tree Antigravity worker', at: 60, chat: true,
+  }
+  const codexAgent: LiveAgent = {
+    session: OTHER, pane: 'structured-agent-session-' + OTHER + ':live', state: 'done', kind: 'codex',
+    title: 'todolist-codex', at: 50, chat: true,
+  }
+  const ws: LocalWorkspace = {
+    ...workspace, agents: [agyAgent, codexAgent],
+  }
+  const rows = snapshotRows([ws], [], [
+    { id: 'ctx_agy_cur', workspace: ws.id, kind: 'antigravity', pane: PANE + ':old', model: 'Gemini Neon (High)', modelSource: 'self-reported' },
+    { id: 'ctx_codex_cur', workspace: ws.id, kind: 'codex', pane: 'structured-agent-session-' + OTHER + ':old', model: 'gpt-6.2-sol' },
+  ]).groups
+  const agyRow = rows[0].workers.find((row) => row.dispatchId === 'ctx_agy_cur')!
+  const codexRow = rows[0].workers.find((row) => row.dispatchId === 'ctx_codex_cur')!
+  assert.equal(agyRow.title, '初始化 orca-worker-tree Antigravity worker')
+  assert.equal(agyRow.model, 'Gemini Neon (High)')
+  assert.equal(agyRow.modelSource, 'self-reported')
+  assert.equal(workerModelDetail(agyRow), 'Gemini Neon (High) · 自报')
+  assert.equal(codexRow.model, 'gpt-6.2-sol')
+  assert.equal(codexRow.modelSource, undefined)
+  assert.equal(workerModelDetail(codexRow), 'gpt-6.2-sol')
+  assert.equal(workerModelDetail({ agent: 'Antigravity', model: null }), 'Antigravity · 模型未知')
+  assert.equal(
+    workerReference(rows[0], agyRow),
+    '[Worker] 开发 / 初始化 orca-worker-tree Antigravity worker（Antigravity · Gemini Neon 〔High〕 · 自报 · 工作中 · dispatch:ctx_agy_cur）',
+  )
+  assert.equal(treeItems(rows, { ...filters, query: '自报' })[0]?.children?.length, 1)
+  assert.equal(treeItems(rows, { ...filters, query: 'Gemini Neon' })[0]?.children?.[0]?.description, '工作中 · Gemini Neon (High) · 自报')
+
+  // Verify projectDispatchDetails captures lineage from terminalResource for same-session follow-ups.
+  const details = projectDispatchDetails({
+    dispatch: { id: 'ctx_cur', runId: 'run_1', taskId: 'task_cur', status: 'dispatched', hostScope: { hostId: 'local' }, assigneePaneKey: PANE },
+    worker: { worktreeId: ws.id, agentTerminalHandle: 'structworker_1', startOptions: { launch: { effective: { agent: 'antigravity', model: null } } } },
+    projection: { host: { id: 'local' }, workspace: { id: ws.id }, provider: { id: 'antigravity', model: null } },
+    terminalResource: { ownerDispatchId: 'ctx_cur', originDispatchId: 'ctx_init', priorOwnerDispatchIds: ['ctx_init', 'ctx_mid'], releaseState: 'retained' },
+  }, { id: 'ctx_cur', workspace: ws.id, kind: 'antigravity' })
+  assert.ok(details)
+  assert.equal(details.dispatch.model, null)
+  assert.equal(details.runId, 'run_1')
+  assert.equal(details.taskId, 'task_cur')
+  assert.equal(details.terminalHandle, 'structworker_1')
+  assert.deepEqual(details.lineageIds, ['ctx_cur', 'ctx_init', 'ctx_mid'])
 })
 
 

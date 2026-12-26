@@ -1,6 +1,7 @@
 export type State = 'working' | 'waiting' | 'blocked' | 'done' | 'idle' | 'unknown'
 export type AgentKind = 'codex' | 'antigravity'
 export type WorkspaceKind = 'worktree' | 'folder'
+export type ModelSource = 'structured' | 'self-reported'
 
 export type LiveAgent = {
   session: string
@@ -42,7 +43,14 @@ export type DispatchCandidate = {
   kind: AgentKind | null
 }
 
-export type Dispatch = { id: string; workspace: string; kind: AgentKind; pane: string; model: string | null }
+export type Dispatch = {
+  id: string
+  workspace: string
+  kind: AgentKind
+  pane: string
+  model: string | null
+  modelSource?: ModelSource
+}
 
 export type WorkerRow = {
   key: string
@@ -50,6 +58,7 @@ export type WorkerRow = {
   state: State
   agent: string
   model: string | null
+  modelSource?: ModelSource
   dispatched: boolean
   dispatchId?: string
   canOpen: boolean
