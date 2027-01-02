@@ -7,7 +7,7 @@ import { setWorkspaceIcon, workspaceIconSpec } from './icons.ts'
 import { parseSelfReportedModel, projectInboxWorkerDone, safeReportedModel, selectSelfReportedModel } from './self-report.ts'
 import { moved, orderedKeys, readPreferences, reconcile } from './order.ts'
 import { preview } from './drag.ts'
-import { menuPosition } from './panel.ts'
+import { menuPosition, showWorkingSpinner } from './panel.ts'
 import { stablePositions } from './reconcile-dom.ts'
 import { snapshotChange } from './snapshot.ts'
 import { copyReference, workerReference } from './reference.ts'
@@ -676,6 +676,21 @@ test('self-reported display preserves provenance and keeps structured Codex rows
   assert.equal(details.taskId, 'task_cur')
   assert.equal(details.terminalHandle, 'structworker_1')
   assert.deepEqual(details.lineageIds, ['ctx_cur', 'ctx_init', 'ctx_mid'])
+})
+
+test('working spinner is enabled only for working state and panel styles cover reduced motion and theme tokens', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { fileURLToPath } = await import('node:url')
+  assert.equal(showWorkingSpinner('working'), true)
+  for (const state of ['waiting', 'blocked', 'done', 'idle', 'unknown'] as const) {
+    assert.equal(showWorkingSpinner(state), false)
+  }
+  const source = await readFile(fileURLToPath(new URL('./panel.ts', import.meta.url)), 'utf8')
+  assert.ok(source.includes('.worker-row[data-state="working"] .worker-spinner'))
+  assert.ok(source.includes('visibility:hidden'))
+  assert.ok(source.includes('prefers-reduced-motion:reduce'))
+  assert.ok(source.includes('var(--orca-border)'))
+  assert.ok(source.includes('var(--orca-primary,var(--orca-foreground))'))
 })
 
 
